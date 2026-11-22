@@ -1,6 +1,6 @@
 # RBM in Physics
 
-This repository accompanies the review paper, Kai Zhang and Sora Sakai 2026 J. Phys. Commun. 10 092001
+This repository accompanies the review paper, Kai Zhang and Sora Sakai 2026 J. Phys. Commun. 10 092001.
 
 It provides sample Python code and model implementations mentioned in the paper.
 
