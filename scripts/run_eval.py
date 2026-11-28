@@ -23,7 +23,7 @@ import utils.physics as physics
 def parse_args():
     parser = argparse.ArgumentParser(description="Evaluate RBM model")
 
-    group = parser.add_mutually_exclusive_group(required=True)
+    group = parser.add_mutually_exclusive_group(required=False)
     group.add_argument(
         "--checkpoint", type=str, default=None, help="Path to checkpoint file"
     )
@@ -115,18 +115,24 @@ def main():
 
     elif args.config:
         config = cfg.load_config(args.config)
-        ckpt_path = cfg.get_checkpoint_path_from_config(config, args.epoch)
-        run_eval(
-            device,
-            ckpt_path,
-            args.n_samples,
-            args.k_gen,
-            ph=args.ph,
-            config=config,
-            epoch=args.epoch,
-        )
+        for trial_config in swp.iter_trial_configs(config):
+            ckpt_path = cfg.get_checkpoint_path_from_config(
+                trial_config, args.epoch
+            )
+            run_eval(
+                device,
+                ckpt_path,
+                args.n_samples,
+                args.k_gen,
+                ph=args.ph,
+                config=trial_config,
+                epoch=args.epoch,
+            )
 
-    return
+    else:
+        raise SystemExit(
+            "At least one of --checkpoint, --config, or --sweep must be used."
+        )
 
 
 def run_eval(

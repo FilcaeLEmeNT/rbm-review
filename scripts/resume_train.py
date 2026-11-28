@@ -5,14 +5,24 @@ from os import path
 import numpy as np
 import math
 import copy
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import torch
 
 from utils.device import get_device
 import utils.config as cfg
 import utils.sweep as swp
 
+iter_trial_configs = swp.iter_trial_configs
+
 from data.data_loader import load_data
 
-from training.training import train_cd, train_sm, train_ptt
+from training.training import (
+    create_sm_optimizer,
+    train_cd,
+    train_sm,
+    train_ptt,
+)
 
 from utils.checkpoint import save_checkpoint, load_checkpoint
 
@@ -57,6 +67,17 @@ def parse_args():
     )
 
     parser.add_argument(
+        "--parallel",
+        nargs="?",
+        const=None,
+        type=int,
+        default=1,
+        metavar="WORKERS",
+        help="Run sweep trials concurrently with WORKERS threads. "
+        "Use --parallel without a value to use all available CPUs.",
+    )
+
+    parser.add_argument(
         "--config",
         type=str,
         default=None,
@@ -81,8 +102,72 @@ def parse_args():
     return parser.parse_args()
 
 
+def configure_parallel_torch_threads(max_workers: int) -> int:
+    """Divide PyTorch CPU threads across concurrent sweep workers."""
+    cpu_count = os.cpu_count() or 1
+    threads_per_worker = max(1, cpu_count // max_workers)
+    torch.set_num_threads(threads_per_worker)
+    return threads_per_worker
+
+
+def run_resume_sweep(
+    device,
+    trial_runs: list[tuple[int, dict, str]],
+    n_epochs: int,
+    max_workers: int = 1,
+    accumulate_errors: bool = False,
+) -> list[dict]:
+    """Resume sweep checkpoints, optionally running several at once."""
+    failed_runs = []
+
+    def execute(trial_run: tuple[int, dict, str]):
+        trial_idx, trial_config, ckpt_path = trial_run
+        print(f"base_dir={trial_config['output']['base_dir']}")
+        print(f"run_name={trial_config['output']['run_name']}\n")
+        if accumulate_errors:
+            try:
+                resume_train(
+                    device, ckpt_path, n_epochs, config=trial_config
+                )
+                return None
+            except Exception as error:
+                return {
+                    "overwrites": trial_config["output"]["run_name"],
+                    "trial": trial_idx,
+                    "error": str(error),
+                }
+
+        resume_train(device, ckpt_path, n_epochs, config=trial_config)
+        return None
+
+    if max_workers == 1:
+        for trial_run in trial_runs:
+            failure = execute(trial_run)
+            if failure is not None:
+                failed_runs.append(failure)
+                print(f"Run failed. Error: {failure['error']}")
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(execute, trial_run)
+                for trial_run in trial_runs
+            ]
+            for future in as_completed(futures):
+                failure = future.result()
+                if failure is not None:
+                    failed_runs.append(failure)
+                    print(f"Run failed. Error: {failure['error']}")
+
+    return failed_runs
+
+
 def main():
     args = parse_args()
+
+    if args.parallel is None:
+        args.parallel = os.cpu_count() or 1
+    if args.parallel < 1:
+        raise SystemExit("--parallel WORKERS must be positive")
 
     # Check args
     if args.sweep and not args.config:
@@ -100,17 +185,42 @@ def main():
         config = cfg.load_config(args.config)
         sweep = cfg.load_config(args.sweep)
         trial_groups = swp.iter_sweep_configs(config, sweep)
-
-        for trial_group in trial_groups:
-            for trial_config in trial_group["configs"]:
-                ckpt_path = cfg.get_checkpoint_path_from_config(
+        trial_runs = [
+            (
+                trial_idx,
+                trial_config,
+                cfg.get_checkpoint_path_from_config(
                     trial_config, args.epoch
-                )
-                resume_train(
-                    device,
-                    ckpt_path,
-                    args.n_epochs,
-                    config=trial_config,
+                ),
+            )
+            for trial_group in trial_groups
+            for trial_idx, trial_config in enumerate(trial_group["configs"])
+        ]
+
+        if args.parallel > 1:
+            threads_per_worker = configure_parallel_torch_threads(
+                args.parallel
+            )
+            print(
+                f"Using {args.parallel} parallel runs with "
+                f"PyTorch operations limited to {threads_per_worker} CPU threads.\n"
+            )
+
+        failed_runs = run_resume_sweep(
+            device,
+            trial_runs,
+            args.n_epochs,
+            max_workers=args.parallel,
+            accumulate_errors=args.accumulate_errors,
+        )
+        if failed_runs:
+            print("Failed runs in sweep:")
+            for failed_run in failed_runs:
+                print(
+                    "\t",
+                    failed_run["overwrites"],
+                    "Error: ",
+                    failed_run["error"],
                 )
 
     elif args.checkpoint:
@@ -119,10 +229,14 @@ def main():
         resume_train(device, ckpt_path, args.n_epochs)
 
     elif args.config:
-        # Get checkpoint path
         config = cfg.load_config(args.config)
-        ckpt_path = cfg.get_checkpoint_path_from_config(config, args.epoch)
-        resume_train(device, ckpt_path, args.n_epochs, config=config)
+        for trial_config in swp.iter_trial_configs(config):
+            ckpt_path = cfg.get_checkpoint_path_from_config(
+                trial_config, args.epoch
+            )
+            resume_train(
+                device, ckpt_path, args.n_epochs, config=trial_config
+            )
 
     else:
         argparse.error(
@@ -175,6 +289,20 @@ def resume_train(device, ckpt_path, n_epochs_arg, config=None):
     checkpoint_interval = training_cfg.get("checkpoint_interval")
     checkpoints_dir = path.join(out_dir, "checkpoints", run_name)
 
+    optimizer = None
+    if training_cfg.get("algorithm") == "SM" and model_type == "gaussian":
+        optimizer = create_sm_optimizer(
+            rbm, training_cfg, starting_epoch=n_epochs_prev
+        )
+        optimizer_state = ckpt.get("optimizer_state")
+        if optimizer_state is None:
+            print(
+                "Warning: checkpoint has no optimizer state; score-matching "
+                "resume will start with fresh Adam moments."
+            )
+        else:
+            optimizer.load_state_dict(optimizer_state)
+
     def save_periodic_checkpoint(epoch, session_history):
         if checkpoint_interval is None or epoch % checkpoint_interval != 0:
             return
@@ -183,7 +311,7 @@ def resume_train(device, ckpt_path, n_epochs_arg, config=None):
         os.makedirs(checkpoints_dir, exist_ok=True)
         save_checkpoint(
             model=rbm,
-            optimizer=None,
+            optimizer=optimizer,
             epoch=epoch,
             config=checkpoint_config,
             history=_merge_histories(
@@ -227,6 +355,7 @@ def resume_train(device, ckpt_path, n_epochs_arg, config=None):
             n_epochs,
             n_epochs_prev,
             checkpoint_callback=save_periodic_checkpoint,
+            optimizer=optimizer,
         )
     elif training_cfg["algorithm"] == "PTT":
         raise NotImplementedError(
@@ -256,7 +385,7 @@ def resume_train(device, ckpt_path, n_epochs_arg, config=None):
 
     save_checkpoint(
         model=rbm,
-        optimizer=None,
+        optimizer=optimizer,
         epoch=n_epochs,
         config=updated_config,
         history=history,

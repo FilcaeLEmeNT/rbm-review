@@ -190,6 +190,26 @@ def _training_cfg_at_epoch(training_cfg: dict, epoch: int) -> dict:
     return current
 
 
+def create_sm_optimizer(
+    model, training_cfg: dict, starting_epoch: int = 0
+) -> torch.optim.Optimizer:
+    """Create the Adam optimizer used by score-matching training."""
+    current = _training_cfg_at_epoch(training_cfg, starting_epoch)
+    lr = current.get("lr")
+    weight_decay = current.get("weight_decay")
+    return torch.optim.Adam(
+        [
+            {"params": [model.W], "lr": lr, "weight_decay": weight_decay},
+            {"params": [model.z], "lr": lr * 0.1, "weight_decay": 0.0},
+            {
+                "params": [model.v_bias, model.h_bias],
+                "lr": lr,
+                "weight_decay": 0.0,
+            },
+        ]
+    )
+
+
 def train_cd(
     model,
     device: torch.device,
@@ -345,6 +365,7 @@ def train_sm(
     starting_epoch: int = 0,
     profiler=None,
     checkpoint_callback: Callable[[int, dict], None] | None = None,
+    optimizer: torch.optim.Optimizer | None = None,
 ) -> dict:
     """Train the RBM model using Score-Matching.
 
@@ -384,17 +405,8 @@ def train_sm(
 
     history = {}
 
-    optimizer = torch.optim.Adam(
-        [
-            {"params": [model.W], "lr": lr, "weight_decay": weight_decay},
-            {"params": [model.z], "lr": lr * 0.1, "weight_decay": 0.0},
-            {
-                "params": [model.v_bias, model.h_bias],
-                "lr": lr,
-                "weight_decay": 0.0,
-            },
-        ]
-    )
+    if optimizer is None:
+        optimizer = create_sm_optimizer(model, training_cfg, starting_epoch)
 
     for epoch in range(n_epochs):
         absolute_epoch = starting_epoch + epoch

@@ -175,7 +175,8 @@ def main():
 
     if args.config:
         config = cfg.load_config(args.config)
-        delete_samples_for_config(config, epoch=args.epoch)
+        for trial_config in swp.iter_trial_configs(config):
+            delete_samples_for_config(trial_config, epoch=args.epoch)
         return
 
     raise SystemExit("One of --checkpoint, --config, or --sweep must be used.")

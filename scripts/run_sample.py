@@ -147,18 +147,20 @@ def main():
         )
 
     elif args.config:
-        # Get checkpoint path
         config = cfg.load_config(args.config)
-        ckpt_path = cfg.get_checkpoint_path_from_config(config, args.epoch)
-        run_sample(
-            device,
-            ckpt_path,
-            args.n_samples,
-            args.k_gen,
-            args.ph,
-            config=config,
-            epoch=args.epoch,
-        )
+        for trial_config in swp.iter_trial_configs(config):
+            ckpt_path = cfg.get_checkpoint_path_from_config(
+                trial_config, args.epoch
+            )
+            run_sample(
+                device,
+                ckpt_path,
+                args.n_samples,
+                args.k_gen,
+                args.ph,
+                config=trial_config,
+                epoch=args.epoch,
+            )
 
     else:
         argparse.error(
@@ -270,7 +272,6 @@ def run_sample(device, ckpt_path, n_samples, k_gen, ph, config=None, epoch=None)
             .float()
             .to(device)
         )  # bernoulli 0,1 with probability prob_h
-        X0 = model.h_to_v(h0)
 
         """
         X0 = torch.ones(n_samples, n_visible) * 0
@@ -293,11 +294,13 @@ def run_sample(device, ckpt_path, n_samples, k_gen, ph, config=None, epoch=None)
 
         # Use Gibbs or Langevin for generation
         if mc == "gibbs":
-            with torch.no_grad():  # no graph, avoid GPU memory growth
+            with torch.no_grad():  # no graph, avoid GPU memory growth\
+                X0 = model.h_to_v(h0)
                 X_gen = model.forward(
                     X0, mc="gibbs", k=k_gen
                 ).detach()  # gibbs or manual diff langevin does not need graph
         else:
+            X0 = model.h_to_v(h0)
             X_gen = model.forward(
                 X0, mc="langevin", k=k_gen, epsilon=epsilon
             ).detach()  # langevin autodiff must use graph, GPU memory cautious

@@ -5,6 +5,7 @@ from os import path
 import math
 import itertools
 import copy
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import torch
 from torch.profiler import profile, ProfilerActivity, tensorboard_trace_handler
@@ -13,8 +14,15 @@ from utils.device import get_device
 import utils.config as cfg
 import utils.sweep as swp
 
+iter_trial_configs = swp.iter_trial_configs
+
 from data.data_loader import load_data
-from training.training import train_cd, train_sm, train_ptt
+from training.training import (
+    create_sm_optimizer,
+    train_cd,
+    train_sm,
+    train_ptt,
+)
 
 from utils.checkpoint import save_checkpoint
 
@@ -60,6 +68,17 @@ def parse_args():
     )
 
     parser.add_argument(
+        "--parallel",
+        nargs="?",
+        const=None,
+        type=int,
+        default=1,
+        metavar="WORKERS",
+        help="Run sweep trials concurrently with WORKERS threads. "
+        "Use --parallel without a value to use all available CPUs.",
+    )
+
+    parser.add_argument(
         "--profile-dir",
         dest="profile_dir",
         type=str,
@@ -89,8 +108,74 @@ def save_config_snapshot(config: dict, sweep: dict | None = None) -> None:
             file.write(cfg.get_yaml_string_from_dict(copy.deepcopy(sweep)))
 
 
+def print_trial_config(trial_config: dict) -> None:
+    print(f"base_dir={trial_config['output']['base_dir']}")
+    print(f"run_name={trial_config['output']['run_name']}")
+    print("")
+
+
+def configure_parallel_torch_threads(max_workers: int) -> int:
+    """Divide PyTorch CPU threads across concurrent sweep workers."""
+    cpu_count = os.cpu_count() or 1
+    threads_per_worker = max(1, cpu_count // max_workers)
+    torch.set_num_threads(threads_per_worker)
+    return threads_per_worker
+
+
+def run_sweep_parallel(
+    device,
+    trial_runs: list[tuple[int, dict]],
+    profile_dir: str | None = None,
+    accumulate_errors: bool = False,
+    max_workers: int = 2,
+) -> list[dict]:
+    """Run sweep trials concurrently and return failures when requested."""
+    failed_runs = []
+
+    def execute(trial: tuple[int, dict]):
+        trial_idx, trial_config = trial
+        print_trial_config(trial_config)
+        if accumulate_errors:
+            try:
+                run_train(
+                    device,
+                    trial_config,
+                    profile_dir=profile_dir,
+                )
+                return None
+            except Exception as error:
+                return {
+                    "config": trial_config,
+                    "overwrites": trial_config["output"]["run_name"],
+                    "trial": trial_idx,
+                    "error": str(error),
+                }
+
+        run_train(
+            device,
+            trial_config,
+            profile_dir=profile_dir,
+        )
+        return None
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(execute, trial) for trial in trial_runs]
+        for future in as_completed(futures):
+            failure = future.result()
+            if failure is not None:
+                failed_runs.append(failure)
+                print(f"Run failed. Error: {failure['error']}")
+
+    return failed_runs
+
+
 def main():
     args = parse_args()
+
+    if args.parallel is None:
+        args.parallel = os.cpu_count() or 1
+    if args.parallel < 1:
+        raise SystemExit("--parallel WORKERS must be positive")
 
     # Load device: Either CPU or CUDA
     device = get_device()
@@ -124,11 +209,30 @@ def main():
 
         failed_runs = []
         sweep_groups = swp.iter_sweep_configs(config_dict, sweep_dict)
-        for trial_group in sweep_groups:
-            for trial_idx, trial_config in enumerate(trial_group["configs"]):
-                print(f"base_dir={trial_config['output']['base_dir']}")
-                print(f"run_name={trial_config['output']['run_name']}")
-                print("")
+        trial_runs = [
+            (trial_idx, trial_config)
+            for trial_group in sweep_groups
+            for trial_idx, trial_config in enumerate(trial_group["configs"])
+        ]
+
+        if args.parallel > 1:
+            threads_per_worker = configure_parallel_torch_threads(
+                args.parallel
+            )
+            print(
+                f"Using {args.parallel} parallel runs with "
+                f"PyTorch operations limited to {threads_per_worker} CPU threads.\n"
+            )
+            failed_runs = run_sweep_parallel(
+                device,
+                trial_runs,
+                profile_dir=args.profile_dir,
+                accumulate_errors=args.accumulate_errors,
+                max_workers=args.parallel,
+            )
+        else:
+            for trial_idx, trial_config in trial_runs:
+                print_trial_config(trial_config)
                 if args.accumulate_errors:
                     try:
                         run_train(
@@ -168,9 +272,7 @@ def main():
     else:
         save_config_snapshot(config_dict)
         for trial_config in swp.iter_trial_configs(config_dict):
-            print(f"base_dir={trial_config['output']['base_dir']}")
-            print(f"run_name={trial_config['output']['run_name']}")
-            print("")
+            print_trial_config(trial_config)
             run_train(device, trial_config, profile_dir=args.profile_dir)
 
 
@@ -278,6 +380,12 @@ def run_train(device, config: dict, profile_dir: str = None):
     # Validate schedule:
     cfg.validate_schedule(training_cfg=training_cfg)
 
+    optimizer = (
+        create_sm_optimizer(rbm, training_cfg)
+        if algorithm == "SM" and model_type == "gaussian"
+        else None
+    )
+
     # Before Training the model, ensure output directory and run name is specified.
     # If unspecified, ask user if to run training anyways without an output.
     output_cfg = updated_config.get("output", {})
@@ -327,7 +435,7 @@ def run_train(device, config: dict, profile_dir: str = None):
         )
         save_checkpoint(
             model=rbm,
-            optimizer=None,
+            optimizer=optimizer,
             epoch=epoch,
             config=updated_config,
             history=history,
@@ -364,6 +472,7 @@ def run_train(device, config: dict, profile_dir: str = None):
                     n_epochs,
                     profiler=prof,
                     checkpoint_callback=save_periodic_checkpoint,
+                    optimizer=optimizer,
                 )
             elif algorithm == "PTT":
                 raise NotImplementedError(
@@ -401,6 +510,7 @@ def run_train(device, config: dict, profile_dir: str = None):
                 training_cfg,
                 n_epochs,
                 checkpoint_callback=save_periodic_checkpoint,
+                optimizer=optimizer,
             )
         elif algorithm == "PTT":
             raise NotImplementedError(
@@ -434,7 +544,7 @@ def run_train(device, config: dict, profile_dir: str = None):
 
     save_checkpoint(
         model=rbm,
-        optimizer=None,
+        optimizer=optimizer,
         epoch=n_epochs,
         config=updated_config,
         history=history,
