@@ -42,7 +42,6 @@ class RBM_multinomial(nn.Module):
         persistent_v_pt: Persistent visible-state used for parallel tempering (PT).
         pt_index_history: Dictionary recording the position history of each original PT chain as chains are swapped.
         pt_chain_perm: List mapping each current PT chain position to its original chain index.
-        persistent_v_pt_energy: Visible energy of each persistent PT chain, tracked separately for use in Metropolis swaps.
         pt_betas: Tensor containing the inverse temperature for each PT chain, with shape [pt_n_chains].
         pt_swap_acceptance: Running acceptance rate of PT chain swaps.
         pt_swap_attempts: Number of PT chain-swap attempts accumulated so far.
@@ -91,8 +90,8 @@ class RBM_multinomial(nn.Module):
         self.register_buffer("persistent_v_pt", None)
         self.pt_index_history = None
         self.pt_chain_perm = None
-        self.persistent_v_pt_energy = None
         self.pt_betas = None
+        self.pt_max_T = None
         self.pt_swap_acceptance = None
         self.pt_swap_attempts = None
         self.mean_field = mf
@@ -491,16 +490,23 @@ class RBM_multinomial(nn.Module):
             ):
                 self._pt_index_history_init(pt_n_chains)
 
-            if (
-                self.pt_betas is None
-                or self.pt_betas.numel() != pt_n_chains
-                or self.pt_betas.device != self.W.device
-            ):
-                self.pt_betas = self.pt_compute_betas(
-                    pt_n_chains=pt_n_chains, pt_max_T=pt_max_T
-                )
+            self._ensure_pt_betas(pt_n_chains, pt_max_T)
             self.pt_swap_attempts = 0
             self.pt_swap_acceptance = 0.0
+
+    def _ensure_pt_betas(
+        self, pt_n_chains: int, pt_max_T: float
+    ) -> None:
+        if (
+            self.pt_betas is None
+            or self.pt_betas.numel() != pt_n_chains
+            or self.pt_betas.device != self.W.device
+            or self.pt_max_T != float(pt_max_T)
+        ):
+            self.pt_betas = self.pt_compute_betas(
+                pt_n_chains=pt_n_chains, pt_max_T=pt_max_T
+            )
+            self.pt_max_T = float(pt_max_T)
 
     def _sample_negative_phase(
         self,
@@ -526,10 +532,7 @@ class RBM_multinomial(nn.Module):
                 return v_sample
 
             if negative_phase_method == "PT":
-                if self.pt_betas is None:
-                    self.pt_betas = self.pt_compute_betas(
-                        pt_n_chains=pt_n_chains, pt_max_T=pt_max_T
-                    )
+                self._ensure_pt_betas(pt_n_chains, pt_max_T)
                 beta_temps = (
                     self.pt_betas[:, None].repeat(1, batch_size).reshape(-1, 1)
                 )
@@ -548,12 +551,6 @@ class RBM_multinomial(nn.Module):
                     self.persistent_v_pt.copy_(
                         evolved_states.reshape(self.persistent_v_pt.shape)
                     )
-                    self.persistent_v_pt_energy = (
-                        self.visible_energy(evolved_states)
-                        .reshape(pt_n_chains, batch_size)
-                        .mean(dim=1)
-                    )
-
                     swap_accepts = 0
                     for i in range(0, pt_n_chains - 1, 2):
                         if self.pt_metropolis_swap(i, i + 1):
@@ -565,14 +562,13 @@ class RBM_multinomial(nn.Module):
                     self._pt_index_history_append()
 
                     if self.pt_swap_attempts is not None:
-                        self.pt_swap_attempts += 2 * (
-                            (pt_n_chains // 2) if pt_n_chains > 1 else 1
-                        )
-                        self.pt_swap_acceptance = (
-                            self.pt_swap_acceptance
-                            * (self.pt_swap_attempts - swap_accepts)
-                            + swap_accepts
-                        ) / self.pt_swap_attempts
+                        previous_attempts = self.pt_swap_attempts
+                        self.pt_swap_attempts += pt_n_chains - 1
+                        if self.pt_swap_attempts:
+                            self.pt_swap_acceptance = (
+                                self.pt_swap_acceptance * previous_attempts
+                                + swap_accepts
+                            ) / self.pt_swap_attempts
 
                 return self.persistent_v_pt[0]
 
@@ -580,6 +576,7 @@ class RBM_multinomial(nn.Module):
                 f"Invalid negative_phase_method={negative_phase_method} given."
             )
 
+    @torch.no_grad()
     def train_batch(
         self,
         v0: torch.Tensor,
@@ -592,14 +589,7 @@ class RBM_multinomial(nn.Module):
         momentum: float = 0.0,
         pt_n_chains: int = 15,
         pt_max_T: float = 5,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        dict,
-    ]:
+    ) -> dict:
         """Perform gradient descent for one batch with k-step CD, PCD, or PT.
 
         Performs gradient descent for a batch with either Contrastive
@@ -826,6 +816,29 @@ class RBM_multinomial(nn.Module):
         for position, original_id in enumerate(self.pt_chain_perm):
             self.pt_index_history[str(original_id)].append(position)
 
+    def _visible_log_unnormalized(
+        self, v: torch.Tensor, beta: torch.Tensor
+    ) -> torch.Tensor:
+        """Compute the log unnormalized marginal probability of visible states."""
+        v = self._reshape_visible(v)
+        return beta * (v @ self.v_bias) + F.softplus(
+            beta * self.xi(v)
+        ).sum(dim=1)
+
+    def _pt_log_swap_ratio(self, idx1: int, idx2: int) -> torch.Tensor:
+        """Compute the log acceptance ratio for swapping two batched PT replicas."""
+        v1 = self.persistent_v_pt[idx1]
+        v2 = self.persistent_v_pt[idx2]
+        beta1 = self.pt_betas[idx1]
+        beta2 = self.pt_betas[idx2]
+        log_ratio_per_sample = (
+            self._visible_log_unnormalized(v2, beta1)
+            + self._visible_log_unnormalized(v1, beta2)
+            - self._visible_log_unnormalized(v1, beta1)
+            - self._visible_log_unnormalized(v2, beta2)
+        )
+        return log_ratio_per_sample.sum()
+
     def pt_metropolis_swap(self, idx1: int, idx2: int) -> bool:
         """Perform a Metropolis swap between two chains in Parallel Tempering (PT).
 
@@ -836,24 +849,13 @@ class RBM_multinomial(nn.Module):
         Returns:
             bool: True if the swap was accepted, False otherwise.
         """
-        beta_term = self.pt_betas[idx1] - self.pt_betas[idx2]
-        with torch.inference_mode():
-            dE = (
-                self.persistent_v_pt_energy[idx1].mean()
-                - self.persistent_v_pt_energy[idx2].mean()
-            )
-        probability = torch.exp(beta_term * dE).clamp(max=1)
+        log_ratio = self._pt_log_swap_ratio(idx1, idx2)
+        acceptance_probability = torch.exp(torch.clamp(log_ratio, max=0))
 
-        if torch.rand(()) < probability:
+        if torch.rand((), device=log_ratio.device) < acceptance_probability:
             tmp = self.persistent_v_pt[idx1].clone()
             self.persistent_v_pt[idx1].copy_(self.persistent_v_pt[idx2])
             self.persistent_v_pt[idx2].copy_(tmp)
-
-            tmp = self.persistent_v_pt_energy[idx1].clone()
-            self.persistent_v_pt_energy[idx1].copy_(
-                self.persistent_v_pt_energy[idx2]
-            )
-            self.persistent_v_pt_energy[idx2].copy_(tmp)
 
             if self.pt_chain_perm is not None:
                 self.pt_chain_perm[idx1], self.pt_chain_perm[idx2] = (
